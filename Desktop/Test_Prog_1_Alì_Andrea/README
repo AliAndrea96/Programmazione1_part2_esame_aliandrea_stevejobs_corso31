@@ -1,0 +1,131 @@
+## Prenotazione corse autobus – Struttura del Progetto e Guida
+
+### Panoramica
+Applicazione Spring Boot (2.6.x) che espone API REST per la gestione di utenti e corse d'autobus con sicurezza JWT e autorizzazione a ruoli (`USER`, `ADMIN`). Il progetto è organizzato per layer: Controller → Service → Repository → Entity, con un modulo `security` dedicato all'autenticazione/autorizzazione.
+
+### Requisiti
+- Java 17
+- Maven 3.x
+- MySQL (config in `src/main/resources/application.properties`)
+
+### Struttura dei package principali
+- `com.dsbd.project.ProjectApplication` – entrypoint Spring Boot
+- `com.dsbd.project.controller`
+  - `UserController` – endpoint pubblici e utente autenticato (`/register`, `/login`, `/me`, `/me/credit/toup`)
+  - `TripController` – endpoint per corse (`/trips`, `/trips/{tripId}/buy`, creazione corse solo `ADMIN`)
+- `com.dsbd.project.service`
+  - `ProjectUserService` – registrazione utenti, generazione token, top-up credito, persistenza
+  - `TripService` – CRUD/ricerca corse, filtri `origin`/`destination`
+  - `ProjectUserDetailsService` – caricamento utente per Spring Security (compat)
+- `com.dsbd.project.repository`
+  - `UserRepository` – accesso utenti (metodo `findByEmail` che ritorna `Optional<User>`)
+  - `TripRepository` – accesso corse (metodi per filtri singoli e combinati)
+- `com.dsbd.project.entity`
+  - `User` – campi: `id`, `name`, `email`, `password` (BCrypt), `credit`, `roles: List<String>`
+  - `Trip` – campi: `id`, `origin`, `destination`, `departureTime`, `price`
+- `com.dsbd.project.dto`
+  - `ReceiptDTO` – ricevuta acquisto con `userId`, `tripId`, `addebito`, `saldoResiduo`
+- `com.dsbd.project.security`
+  - `WebSecurityConfig` – configurazione Security (stateless, regole di accesso, `JwtAuthenticationFilter`, `DaoAuthenticationProvider`)
+  - `JwtUtils` – generazione/validazione JWT (HS512) con segreto Base64
+  - `JwtAuthenticationFilter` – estrae/valida JWT e popola il SecurityContext
+  - `CustomUserDetailsService` – mapping ruoli → authorities con prefisso `ROLE_`
+  - `BasicAuthRequest`, `AuthResponse` – DTO login
+
+### Sicurezza: Autenticazione e Autorizzazione
+- Token: JWT firmati HS512 (header `Authorization: Bearer <token>`)
+- Segreto: `jwt.secret` in `application.properties` (Base64, dimensione adeguata)
+- Scadenze: `jwt.expiration` (access), `jwt.refreshExpiration` (refresh) – in millisecondi
+- Password: salvate con BCrypt (`PasswordEncoder`)
+- Ruoli: `USER`, `ADMIN` (memorizzati in `User.roles` come stringhe). Default `USER` in registrazione se non specificato
+- Regole principali in `WebSecurityConfig`:
+  - Pubblici: `POST /register`, `POST /login`, `GET /trips`
+  - Autenticati (`USER` o `ADMIN`): `GET /me`, `PATCH /me/**`, `POST /trips/{tripId}/buy`
+  - Solo ADMIN: `POST /trips`
+
+### Endpoint
+| Metodo | Path | Descrizione | Accesso |
+| --- | --- | --- | --- |
+| POST | `/register` | Registra nuovo utente (default ruolo `USER`) | Pubblico |
+| POST | `/login` | Autentica e restituisce `{accessToken, refreshToken}` | Pubblico |
+| GET | `/me` | Dati dell'utente autenticato | Autenticato |
+| PATCH | `/me/credit/toup` | Ricarica il proprio credito: body `{ "amount": number }` | Autenticato |
+| GET | `/trips` | Elenco corse. Filtri opzionali: `origin`, `destination` | Pubblico |
+| POST | `/trips/{tripId}/buy` | Acquisto corsa; verifica credito e addebita | Autenticato |
+| POST | `/trips` | Crea nuova corsa | Solo ADMIN |
+
+Nota filtri `/trips`:
+- `GET /trips?origin=Catania&destination=Palermo` (entrambi)
+- `GET /trips?origin=Catania` (solo origine)
+- `GET /trips?destination=Palermo` (solo destinazione)
+
+### Flusso tipico con Postman
+1) Registrazione
+```
+POST /register
+{ "name": "Mario Rossi", "email": "mario@test.it", "password": "Pwd123!" }
+```
+2) Login
+```
+POST /login
+{ "email": "mario@test.it", "password": "Pwd123!" }
+→ { "accessToken": "...", "refreshToken": "..." }
+```
+3) Richiesta autenticata (es. profilo)
+```
+GET /me
+Header: Authorization: Bearer <accessToken>
+```
+4) Ricarica credito
+```
+PATCH /me/credit/toup
+Header: Authorization: Bearer <accessToken>
+Body: { "amount": 20 }
+```
+5) Creazione corsa (solo ADMIN)
+```
+POST /trips
+Header: Authorization: Bearer <accessToken_admin>
+Body: { "origin": "Catania", "destination": "Palermo", "departureTime": "2025-11-01T09:30:00", "price": 19.90 }
+```
+6) Acquisto corsa
+```
+POST /trips/{tripId}/buy
+Header: Authorization: Bearer <accessToken>
+Body: (vuoto)
+```
+
+### Logica di Business chiave
+- Registrazione: verifica univocità `email`, hashing password, `credit` ≥ 0, ruolo di default `USER` se non fornito
+- Top-up: consente solo importi positivi; aggiorna e persiste il saldo
+- Acquisto: verifica esistenza corsa, controlla sufficienza credito, addebita e restituisce `ReceiptDTO`
+
+### Configurazione (`application.properties`)
+- DB MySQL: URL, username, password (modificare per il proprio ambiente)
+- JPA/Hibernate: `ddl-auto=update`
+- JWT: `jwt.secret` (Base64), `jwt.expiration`, `jwt.refreshExpiration`
+- Swagger OpenAPI (springdoc): UI abilitata (endpoint documentazione se presenti)
+
+### Build & Run
+```
+mvn clean package
+mvn spring-boot:run
+```
+Applicazione su `http://localhost:8080`.
+
+### Errori e codici di stato
+- 400 Bad Request: validazioni input fallite (es. `amount <= 0`)
+- 401 Unauthorized: token assente/scaduto/non valido
+- 403 Forbidden: permessi insufficienti (es. USER su `POST /trips`)
+- 404 Not Found: risorsa non trovata (es. corsa inesistente)
+- 422 Unprocessable Entity: credito insufficiente in acquisto
+
+### Note sul codice
+- Authorities con prefisso `ROLE_` derivate da `User.roles`
+- `DaoAuthenticationProvider` + `CustomUserDetailsService` + `BCryptPasswordEncoder`
+- `SecurityFilterChain` stateless con `JwtAuthenticationFilter` inserito prima di `UsernamePasswordAuthenticationFilter`
+
+### Estensioni possibili
+- Refresh del token via endpoint dedicato
+- Paginazione/ordinamento su `/trips`
+- Audit log e storico acquisti
